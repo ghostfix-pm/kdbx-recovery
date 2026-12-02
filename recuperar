@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Asistente de recuperación de bases KeePass para Linux."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+PROYECTO = Path(__file__).resolve().parent
+
+
+def elegir(pregunta, opciones):
+    print(f"\n{pregunta}")
+    for numero, (etiqueta, _) in enumerate(opciones, 1):
+        print(f"  {numero}. {etiqueta}")
+    while True:
+        valor = input("Número (Enter para cancelar): ").strip()
+        if not valor:
+            raise KeyboardInterrupt
+        if valor.isascii() and valor.isdecimal() and 1 <= int(valor) <= len(opciones):
+            return opciones[int(valor) - 1][1]
+        print("Escribe uno de los números de la lista.")
+
+
+def seleccionar_ruta(carpeta):
+    titulo = "Elige dónde guardar los resultados" if carpeta else "Elige la copia de tu partición"
+    grafico = (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")) and shutil.which("zenity")
+    if grafico:
+        comando = ["zenity", "--file-selection", "--title=" + titulo]
+        if carpeta:
+            comando.append("--directory")
+        dialogo = subprocess.run(comando, capture_output=True, text=True)
+        if dialogo.returncode == 0:
+            return Path(dialogo.stdout.removesuffix("\n"))
+        if dialogo.returncode == 1 and not dialogo.stderr.strip():
+            raise KeyboardInterrupt
+    print(titulo + ". Puedes pegar una ruta con espacios.")
+    while True:
+        valor = input("Ruta (Enter para cancelar): ")
+        if not valor:
+            raise KeyboardInterrupt
+        ruta = Path(valor).expanduser()
+        valida = ruta.is_dir() if carpeta else ruta.is_file()
+        if valida:
+            return ruta.absolute()
+        print("Elige una carpeta existente." if carpeta else "Ese archivo no está disponible.")
+
+
+def discos():
+    resultado = subprocess.run(
+        ["lsblk", "-J", "-l", "-o", "PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS"],
+        check=True, capture_output=True, text=True,
+    )
+    opciones = []
+    for disco in json.loads(resultado.stdout)["blockdevices"]:
+        if disco["fstype"] == "ext4" and not any(disco["mountpoints"] or []):
+            nombre = disco["label"] or "Sin etiqueta"
+            opciones.append((f"{nombre} · {disco['size']} · {disco['path']}", Path(disco["path"])))
+    return opciones
+
+
+def main():
+    print("KDBX Recovery · Recuperar una base de KeePass")
+    print("Ten a mano otro disco para guardar lo que encontremos.")
+    modo = elegir("¿Dónde quieres buscar?", [
+        ("En el disco que contenía la base", "disco"),
+        ("En una copia del disco (archivo de imagen de la partición)", "imagen"),
+    ])
+    if modo == "disco":
+        opciones = discos()
+        if not opciones:
+            print("No hay volúmenes ext4 desmontados disponibles. Si la base estaba en el "
+                  "disco del sistema, arranca desde un USB live. También puedes usar una imagen.")
+            return 1
+        fuente = elegir("Elige el volumen por su nombre y tamaño.", opciones)
+    else:
+        fuente = seleccionar_ruta(False)
+        with fuente.open("rb") as archivo:
+            archivo.seek(1080)
+            if archivo.read(2) != b"\x53\xef":
+                print("El archivo elegido no parece una imagen de partición ext4. "
+                      "Comprueba que elegiste la partición que contenía la base.")
+                return 1
+    print("\nElige una carpeta en el disco de destino. Crearemos allí una carpeta privada.")
+    destino = seleccionar_ruta(True)
+    print(f"\nBuscar en: {fuente}\nGuardar en: {destino}")
+    if input("¿Empezar la búsqueda? [s/N] ").strip().lower() not in ("s", "sí", "si"):
+        raise KeyboardInterrupt
+
+    comando = [sys.executable, str(PROYECTO / "disco/destino.py"), "--asistente",
+               "--dispositivo", str(fuente), "--salida", str(destino)]
+    if modo == "disco" and not os.access(fuente, os.R_OK):
+        if not shutil.which("sudo"):
+            print("Falta permiso para leer el disco. Usa una imagen legible o un sistema con sudo.")
+            return 1
+        print("El sistema pedirá permiso para leer el disco.")
+        comando.insert(0, "sudo")
+    resultado = subprocess.run(comando, stdout=subprocess.PIPE, text=True)
+    if resultado.returncode:
+        print("La búsqueda no terminó. Revisa el mensaje anterior antes de repetirla.")
+        return 1
+    sesion = Path(resultado.stdout.removesuffix("\n"))
+    carpeta = sesion / "candidatos"
+    cantidad = len(list(carpeta.glob("*.kdbx")))
+    if not cantidad:
+        print(f"Terminamos sin encontrar bases candidatas. Comprueba el volumen elegido.\nInforme: {sesion}")
+        return 0
+    print(f"\nArchivos para comprobar: {cantidad}\nCarpeta: {carpeta}")
+    print("Ábrelos con KeePassXC y tus credenciales habituales. Busca una entrada que reconozcas.")
+    if (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+        if input("¿Abrir la carpeta de resultados? [S/n] ").strip().lower() in ("", "s", "sí", "si"):
+            subprocess.run(["xdg-open", str(carpeta)], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Búsqueda cancelada.")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"No se pudo continuar: {exc}")

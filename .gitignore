@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.kdbx
+*.raw
+*.img
+*.qcow2
+*.bin
+*.keyx
+.env
+.aws/
+.agents/
+.codex/
+
+# Material de desarrollo local
+/tests/
+/laboratorio-vm/
+test_*.py
+*.log
